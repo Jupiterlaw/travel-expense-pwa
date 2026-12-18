@@ -1,4 +1,4 @@
-const CACHE = 'yiwu-expense-v3';
+const CACHE = 'yiwu-expense-v4';
 const ASSETS = ['./manifest.webmanifest', './icon-180.png', './icon-512.png'];
 
 self.addEventListener('install', e => {

@@ -416,6 +416,12 @@
           </div>
           <div class="step"><div class="n">4</div><div class="tx2">複製部署後 <b>/exec</b> 結尾嘅網址，貼喺下面</div></div>
           <input id="endpointInput" placeholder="https://script.google.com/macros/s/…/exec" autocomplete="off" spellcheck="false">
+          <input id="secretInput" type="password" placeholder="存取密鑰（可選，要同 Apps Script 嘅 SECRET 一致）" autocomplete="off" spellcheck="false" style="margin-top:8px">
+          <div style="display:flex;gap:8px;margin-top:8px">
+            <input id="meNameInput" placeholder="「我」喺表入面叫…" autocomplete="off" spellcheck="false">
+            <input id="partnerNameInput" placeholder="「同伴」喺表入面叫…" autocomplete="off" spellcheck="false">
+          </div>
+          <p style="font-size:11px;color:#8A93A8;line-height:1.6;margin:8px 2px 0">付款人名稱要同 Sheet 入面寫法一致（例如表入面寫英文名），AA 先計得啱。留空就用「我／同伴」。</p>
           <div class="modal-btns">
             <button class="btn ghost-btn" id="connectCancel">取消</button>
             <button class="btn primary" id="connectSave">測試並儲存</button>
@@ -434,14 +440,29 @@
  * 部署：部署 → 新增部署作業 → 類型「網頁應用程式」
  *       執行身分：我　|　誰可以存取：任何人
  * 部署後把 /exec 結尾的網址貼回 App 的「設定 → 連接 Google Sheet」
+ *
+ * 指令碼屬性（設定 → 指令碼屬性）：
+ *   SHEET_ID  必填，試算表 ID
+ *   SECRET    可選，存取密鑰；設定後 App 要填同一條密鑰先讀寫到。
+ *             唔設定就任何攞到 /exec 網址嘅人都可以讀寫刪，唔好公開條網址。
+ *
+ * 表格格式：A 日期 | B 項目 | C 類別 | D 金額 HKD | E 金額 CNY |
+ *           F 付款人 | G 付款方式 | H 備註 | I ID（隱藏欄，App 自動維護）
+ * 最底「合計」行嘅公式會自動維護，計晒合計以上所有行。
  */
-// Sheet ID 唔寫喺 code。喺 Apps Script 編輯器「設定 → 指令碼屬性」新增 SHEET_ID。
-const SHEET_ID = PropertiesService.getScriptProperties().getProperty('SHEET_ID') || '';
+const PROPS = PropertiesService.getScriptProperties();
+const SHEET_ID = PROPS.getProperty('SHEET_ID') || '';
+const SECRET = PROPS.getProperty('SECRET') || '';
 const TOTAL_LABEL = '合計';
+const COLS = 9;
 
 function sh_() {
   if (!SHEET_ID) throw new Error('未設定 SHEET_ID：請喺 Apps Script 設定頁新增指令碼屬性 SHEET_ID');
   return SpreadsheetApp.openById(SHEET_ID).getSheets()[0];
+}
+
+function checkKey_(key) {
+  if (SECRET && String(key || '') !== SECRET) throw new Error('密鑰不正確');
 }
 
 function out_(obj) {
@@ -452,6 +473,7 @@ function out_(obj) {
 function doGet(e) {
   try {
     var p = (e && e.parameter) || {};
+    checkKey_(p.key);
     if (p.action === 'ping') return out_({ ok: true, pong: Date.now() });
     return out_({ ok: true, rows: readRows_(), meta: meta_() });
   } catch (err) {
@@ -464,9 +486,10 @@ function doPost(e) {
   try {
     lock.waitLock(20000);
     var body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+    checkKey_(body.key);
     var action = body.action || 'append';
     if (action === 'append') return out_(appendRows_(body.rows || []));
-    if (action === 'delete') return out_(deleteRow_(body.row, body.check));
+    if (action === 'delete') return out_(deleteRow_(body));
     if (action === 'ping') return out_({ ok: true, pong: Date.now() });
     return out_({ ok: false, error: 'unknown action' });
   } catch (err) {
@@ -486,6 +509,21 @@ function findTotalRow_(sh) {
   return 0;
 }
 
+/* 合計公式用 INDEX+ROW()，插入／刪除行之後都計晒合計以上所有行，
+   唔會再出現新入嘅行跌出 SUM 範圍之外。 */
+function fixTotalFormulas_(sh) {
+  var totalRow = findTotalRow_(sh);
+  if (!totalRow || totalRow < 3) return;
+  sh.getRange(totalRow, 4).setFormula('=SUM(D2:INDEX(D:D,ROW()-1))');
+  sh.getRange(totalRow, 5).setFormula('=SUM(E2:INDEX(E:E,ROW()-1))');
+}
+
+function ensureIdHeader_(sh) {
+  if (String(sh.getRange(1, 9).getValue() || '').trim() !== 'ID') {
+    sh.getRange(1, 9).setValue('ID');
+  }
+}
+
 function fmtDate_(v) {
   if (v instanceof Date) {
     return v.getFullYear() + '/' +
@@ -501,11 +539,17 @@ function num_(v) {
   return isNaN(n) ? '' : n;
 }
 
+/* 防公式注入：文字以 = + - @ 開頭會被 Sheets 當公式，前面加 ' 變純文字 */
+function txt_(v) {
+  var s = String(v == null ? '' : v);
+  return /^[=+\-@]/.test(s) ? "'" + s : s;
+}
+
 function readRows_() {
   var sh = sh_();
   var last = sh.getLastRow();
   if (last < 2) return [];
-  var raw = sh.getRange(2, 1, last - 1, 8).getValues();
+  var raw = sh.getRange(2, 1, last - 1, COLS).getValues();
   var rows = [];
   for (var i = 0; i < raw.length; i++) {
     var r = raw[i];
@@ -515,6 +559,7 @@ function readRows_() {
     if (title === TOTAL_LABEL) continue;
     rows.push({
       row: i + 2,
+      id: String(r[8] || '').trim(),
       date: date,
       title: title,
       cat: String(r[2] || '').trim(),
@@ -530,12 +575,11 @@ function readRows_() {
 
 function meta_() {
   var sh = sh_();
-  var totalRow = findTotalRow_(sh);
   return {
     sheet: sh.getName(),
-    totalRow: totalRow,
+    totalRow: findTotalRow_(sh),
     lastRow: sh.getLastRow(),
-    headers: sh.getRange(1, 1, 1, 8).getValues()[0].map(String)
+    headers: sh.getRange(1, 1, 1, COLS).getValues()[0].map(String)
   };
 }
 
@@ -546,8 +590,20 @@ function toDate_(s) {
   return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0);
 }
 
+function findRowById_(sh, id) {
+  if (!id) return 0;
+  var last = sh.getLastRow();
+  if (last < 2) return 0;
+  var ids = sh.getRange(2, 9, last - 1, 1).getValues();
+  for (var i = 0; i < ids.length; i++) {
+    if (String(ids[i][0] || '').trim() === String(id).trim()) return i + 2;
+  }
+  return 0;
+}
+
 function appendRows_(rows) {
   var sh = sh_();
+  ensureIdHeader_(sh);
   if (!rows.length) return { ok: true, added: [], count: 0 };
 
   var totalRow = findTotalRow_(sh);
@@ -556,39 +612,55 @@ function appendRows_(rows) {
 
   for (var i = 0; i < rows.length; i++) {
     var r = rows[i];
+    var id = String(r.id || '').trim() || Utilities.getUuid();
+    var existing = findRowById_(sh, id);
+    if (existing) {  // 重試同步唔會重複入賬
+      added.push({ row: existing, id: id, title: r.title || '', deduped: true });
+      continue;
+    }
     sh.insertRowBefore(insertAt);
-    var range = sh.getRange(insertAt, 1, 1, 8);
-    var d = toDate_(r.date);
+    var range = sh.getRange(insertAt, 1, 1, COLS);
     range.setValues([[
-      d,
-      r.title || '',
-      r.cat || '',
+      toDate_(r.date),
+      txt_(r.title || ''),
+      txt_(r.cat || ''),
       r.hkd === '' || r.hkd === null || r.hkd === undefined ? '' : Number(r.hkd),
       r.cny === '' || r.cny === null || r.cny === undefined ? '' : Number(r.cny),
-      r.payer || '',
-      r.pay || '',
-      r.note || ''
+      txt_(r.payer || ''),
+      txt_(r.pay || ''),
+      txt_(r.note || ''),
+      id
     ]]);
     range.setNumberFormats([[
-      'yyyy/mm/dd', '@', '@', '#,##0.00', '#,##0.00', '@', '@', '@'
+      'yyyy/mm/dd', '@', '@', '#,##0.00', '#,##0.00', '@', '@', '@', '@'
     ]]);
-    added.push({ row: insertAt, title: r.title || '' });
+    added.push({ row: insertAt, id: id, title: r.title || '' });
     insertAt++;
   }
 
+  fixTotalFormulas_(sh);
   return { ok: true, added: added, count: added.length };
 }
 
-function deleteRow_(row, check) {
-  if (!row) return { ok: false, error: 'missing row' };
+function deleteRow_(body) {
   var sh = sh_();
-  var cur = sh.getRange(Number(row), 1, 1, 8).getValues()[0];
-  var title = String(cur[1] || '').trim();
-  if (check && title !== String(check).trim()) {
-    return { ok: false, error: 'row mismatch', found: title };
+  var row = findRowById_(sh, body.id);
+  if (!row && body.row) {
+    var cur = sh.getRange(Number(body.row), 1, 1, COLS).getValues()[0];
+    var title = String(cur[1] || '').trim();
+    if (body.check && title !== String(body.check).trim()) {
+      return { ok: false, error: 'row mismatch', found: title };
+    }
+    if (body.hkd !== null && body.hkd !== undefined && body.hkd !== '' &&
+        Math.abs(num_(cur[3]) - Number(body.hkd)) > 0.005) {
+      return { ok: false, error: 'row mismatch', found: title };
+    }
+    row = Number(body.row);
   }
-  sh.deleteRow(Number(row));
-  return { ok: true, row: Number(row) };
+  if (!row) return { ok: false, error: 'not found' };
+  sh.deleteRow(row);
+  fixTotalFormulas_(sh);
+  return { ok: true, row: row };
 }
 </script>
 <script>
@@ -625,14 +697,19 @@ function seedItems(){
   return [];
 }
 
-let S = { endpoint:'', rate:1.09, budget:8000, items:[], lastSync:0, syncErr:null, firstRun:true };
+let S = { endpoint:'', secret:'', payerNames:{ me:'', partner:'' }, rate:1.09, budget:8000, items:[], pendingDeletes:[], lastSync:0, syncErr:null, firstRun:true };
 
 function loadState(){
   try{
     const raw = localStorage.getItem(KEY);
     if(raw){
       const d = JSON.parse(raw);
-      if(d && Array.isArray(d.items)){ S = Object.assign(S, d); S.firstRun = false; return; }
+      if(d && Array.isArray(d.items)){
+        S = Object.assign(S, d);
+        S.payerNames = Object.assign({ me:'', partner:'' }, d.payerNames || {});
+        if(!Array.isArray(S.pendingDeletes)) S.pendingDeletes = [];
+        S.firstRun = false; return;
+      }
     }
   }catch(e){}
   S.items = seedItems();
@@ -670,13 +747,22 @@ const cnyOf = it => {
 /* 該筆的實際匯率（兩邊都有數才算得準） */
 const rateOf = it => (hasNum(it.hkd) && hasNum(it.cny) && nz(it.cny) > 0) ? nz(it.hkd) / nz(it.cny) : null;
 const totalHKD = (list) => (list || S.items).reduce((s,i) => s + hkdOf(i), 0);
+const tripItems = () => S.items.filter(i => i.payer !== '公司');
+const newId = () => (window.crypto && crypto.randomUUID) ? crypto.randomUUID()
+  : 'x' + Date.now() + '-' + Math.random().toString(36).slice(2, 10);
+/* App 內用「我／同伴／公司」；Sheet 可用真名，靠設定對應，唔寫死喺公開 code */
+const sheetPayer = p => p === '我' ? (S.payerNames.me || '我')
+  : p === '同伴' ? (S.payerNames.partner || '同伴') : p;
+const appPayer = p => (p === '我' || (S.payerNames.me && p === S.payerNames.me)) ? '我'
+  : (p === '同伴' || (S.payerNames.partner && p === S.payerNames.partner)) ? '同伴' : p;
+const payerLabel = p => sheetPayer(p);
 
 function catOf(id){ return CATMAP[id] || CATMAP['其他']; }
 function iconSVG(cat, size, sw){
   return '<svg width="'+size+'" height="'+size+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="'+(sw||1.7)+
     '" stroke-linecap="round" stroke-linejoin="round">'+cat.ic+'</svg>';
 }
-function pendingCount(){ return S.items.filter(i => !i.synced).length; }
+function pendingCount(){ return S.items.filter(i => !i.synced).length + (S.pendingDeletes || []).length; }
 
 function dayInfo(){
   const s = parseD(TRIP.start), e = parseD(TRIP.end), t = parseD(TODAY);
@@ -696,6 +782,7 @@ function epUrl(params){
 }
 
 async function apiGet(params){
+  if(S.secret) params = Object.assign({}, params, { key: S.secret });
   const r = await fetch(epUrl(params), { method:'GET', redirect:'follow', cache:'no-store' });
   const t = await r.text();
   try{ return JSON.parse(t); }catch(e){ throw new Error('回應格式不正確'); }
@@ -704,7 +791,7 @@ async function apiPost(body){
   const r = await fetch(S.endpoint, {
     method:'POST', redirect:'follow',
     headers:{ 'Content-Type':'text/plain;charset=utf-8' },
-    body: JSON.stringify(body)
+    body: JSON.stringify(S.secret ? Object.assign({}, body, { key: S.secret }) : body)
   });
   const t = await r.text();
   try{ return JSON.parse(t); }catch(e){ throw new Error('回應格式不正確'); }
@@ -712,10 +799,11 @@ async function apiPost(body){
 
 function sheetRowOf(it){
   return {
+    id: it.id,
     date: it.date, title: it.title, cat: it.cat,
     hkd: hasNum(it.hkd) ? Number(it.hkd) : (hasNum(it.amount) && it.cur === 'HKD' ? Number(it.amount) : ''),
     cny: hasNum(it.cny) ? Number(it.cny) : (hasNum(it.amount) && it.cur === 'CNY' ? Number(it.amount) : ''),
-    payer: it.payer, pay: it.pay, note: it.note || ''
+    payer: sheetPayer(it.payer), pay: it.pay, note: it.note || ''
   };
 }
 
@@ -733,6 +821,20 @@ async function pushPending(){
   return { pushed: (res.added || []).length };
 }
 
+async function flushDeletes(){
+  if(!S.endpoint || !S.pendingDeletes.length) return { deleted: 0 };
+  let done = 0;
+  for(const d of S.pendingDeletes.slice()){
+    const res = await apiPost({ action:'delete', id: d.id, row: d.row, check: d.title, hkd: d.hkd });
+    if(!res.ok && res.error !== 'not found') throw new Error(res.error || '刪除同步失敗');
+    S.pendingDeletes = S.pendingDeletes.filter(x => x !== d);
+    done++;
+  }
+  S.lastSync = Date.now();
+  saveState();
+  return { deleted: done };
+}
+
 async function pullRows(){
   if(!S.endpoint) throw new Error('未連接');
   const res = await apiGet({ action:'list' });
@@ -740,28 +842,43 @@ async function pullRows(){
   const rows = res.rows || [];
   const local = S.items;
   const used = new Set();
+  const deleting = new Set(S.pendingDeletes.map(d => d.id));
+  const sheetIds = new Set(rows.map(r => r.id).filter(Boolean));
 
   rows.forEach(r => {
+    if(r.id && deleting.has(r.id)) return;
     const hkd = hasNum(r.hkd) ? Number(r.hkd) : null;
     const cny = hasNum(r.cny) ? Number(r.cny) : null;
     if(!r.title && !hkd && !cny) return;
-    const hit = local.find((it, i) =>
+    let hit = r.id ? local.find((it, i) => !used.has(i) && it.id === r.id) : null;
+    if(!hit) hit = local.find((it, i) =>
       !used.has(i) && it.date === normDate(r.date) && it.title === r.title &&
       Math.abs(hkdOf(it) - (hkd !== null ? hkd : cny * S.rate)) < 0.05);
     if(hit){
       used.add(local.indexOf(hit));
+      if(r.id) hit.id = r.id;
       hit.synced = true; hit.row = r.row;
+      hit.date = normDate(r.date); hit.title = r.title || hit.title;
+      hit.cat = r.cat || hit.cat;
       if(hkd !== null) hit.hkd = hkd;
       if(cny !== null) hit.cny = cny;
+      hit.payer = appPayer(r.payer || PAYERS[0]);
+      hit.pay = r.pay || hit.pay; hit.note = r.note || '';
       return;
     }
     local.push({
-      id: 'r' + r.row, date: normDate(r.date), title: r.title || '(未命名)',
+      id: r.id || ('r' + r.row), date: normDate(r.date), title: r.title || '(未命名)',
       cat: r.cat || '其他', hkd, cny,
-      payer: r.payer || PAYERS[0], pay: r.pay || '', note: r.note || '',
+      payer: appPayer(r.payer || PAYERS[0]), pay: r.pay || '', note: r.note || '',
       synced: true, row: r.row
     });
+    used.add(local.length - 1);
   });
+
+  /* Sheet 嗰邊刪咗嘅，本機同步刪除（只限曾經同步過、而家唔喺表入面嘅） */
+  if(rows.length){
+    S.items = local.filter(it => !it.synced || !it.row || sheetIds.has(it.id) || deleting.has(it.id));
+  }
   S.lastSync = Date.now();
   saveState();
   return { total: rows.length };
@@ -777,6 +894,7 @@ async function syncNow(silent){
   if(!navigator.onLine){ if(!silent) toast('離線中，稍後會自動同步'); return; }
   try{
     if(!silent) toast('同步中…');
+    await flushDeletes();
     await pushPending();
     await pullRows();
     S.syncErr = null;
@@ -797,17 +915,18 @@ let filterCat = null;
 
 function renderHome(){
   const items = S.items;
-  const total = totalHKD();
+  const trip = tripItems();
+  const total = totalHKD(trip);
   const budget = S.budget || 0;
   const pct = budget ? Math.min(100, total / budget * 100) : 0;
   const left = budget - total;
   const di = dayInfo();
 
-  const hkdPaid = items.reduce((s,i) => s + hkdOf(i), 0);
-  const cnyPaid = items.reduce((s,i) => s + cnyOf(i), 0);
+  const hkdPaid = trip.reduce((s,i) => s + hkdOf(i), 0);
+  const cnyPaid = trip.reduce((s,i) => s + cnyOf(i), 0);
 
   const cs = CATS.map(c => ({
-    ...c, sum: items.filter(i => i.cat === c.id).reduce((s,i) => s + hkdOf(i), 0)
+    ...c, sum: trip.filter(i => i.cat === c.id).reduce((s,i) => s + hkdOf(i), 0)
   })).filter(c => c.sum > 0).sort((a,b) => b.sum - a.sum);
   const top3 = cs.slice(0, 3);
 
@@ -831,7 +950,7 @@ function renderHome(){
     const head = '<div class="daylabel"><span>'+fmtMD(d)+' · '+WEEK[d.getDay()]+'</span><span>'+money(sub)+'</span></div>';
     const rows = groups[date].map(it => {
       const cat = catOf(it.cat);
-      const meta = [it.payer, it.pay].filter(Boolean).join(' · ');
+      const meta = [payerLabel(it.payer), it.pay].filter(Boolean).join(' · ');
       const sub = hasNum(it.cny) ? '<small>¥' + nf(it.cny, 2) + '</small>' : '';
       const est = it.hkdEst ? '<em class="est">≈</em>' : '';
       return `<div class="tx" data-id="${it.id}">
@@ -909,8 +1028,8 @@ function renderHome(){
 
 /* ================= 統計 ================= */
 function renderStats(){
-  const items = S.items;
-  const total = totalHKD();
+  const items = tripItems();
+  const total = totalHKD(items);
   const cs = CATS.map(c => ({ ...c, sum: items.filter(i => i.cat === c.id).reduce((s,i) => s + hkdOf(i), 0) }))
                  .filter(c => c.sum > 0).sort((a,b) => b.sum - a.sum);
 
@@ -961,9 +1080,19 @@ function renderStats(){
       <div class="pc">${Math.round(p)}%</div></div>`;
   }).join('');
 
-  const byPayer = PAYERS.map(p => ({
-    name: p, sum: items.filter(i => i.payer === p).reduce((s,i)=>s+hkdOf(i),0)
+  const byPayer = PAYERS.filter(p => p !== '公司').map(p => ({
+    name: payerLabel(p), sum: items.filter(i => i.payer === p).reduce((s,i)=>s+hkdOf(i),0)
   })).filter(p => p.sum > 0).sort((a,b)=>b.sum-a.sum);
+  const meSum = items.filter(i => i.payer === '我').reduce((s,i)=>s+hkdOf(i),0);
+  const partnerSum = items.filter(i => i.payer === '同伴').reduce((s,i)=>s+hkdOf(i),0);
+  const sharedTotal = meSum + partnerSum;
+  const aaDiff = Math.abs(meSum - partnerSum) / 2;
+  const aaLine = sharedTotal <= 0 ? ''
+    : aaDiff < 0.005 ? '兩邊啱啱好，唔使找數'
+    : (meSum > partnerSum
+        ? esc(payerLabel('同伴')) + ' 應俾返 ' + esc(payerLabel('我')) + ' <b>' + money(aaDiff) + '</b>'
+        : esc(payerLabel('我')) + ' 應俾返 ' + esc(payerLabel('同伴')) + ' <b>' + money(aaDiff) + '</b>');
+  const companySum = totalHKD(S.items.filter(i => i.payer === '公司'));
   const payerMax = Math.max.apply(null, byPayer.map(p=>p.sum).concat([1]));
   const payerRows = byPayer.map(p => `
     <div class="rank">
@@ -1001,8 +1130,9 @@ function renderStats(){
     </div>
 
     <div class="card chart-card">
-      <div class="chart-head"><h3>付款人分帳</h3><span>${byPayer.length} 人</span></div>
+      <div class="chart-head"><h3>付款人分帳 · AA</h3><span>每人 ${money(sharedTotal/2)}</span></div>
       ${payerRows || '<div class="empty">暫無資料</div>'}
+      ${aaLine ? '<p class="insight" style="margin-top:10px">' + aaLine + '<br><small style="color:#8A93A8">假設「我／同伴」嘅支出全部二人平分；「公司」付款唔入 AA 同預算' + (companySum > 0 ? '（公司已付 ' + money(companySum) + '）' : '') + '</small></p>' : ''}
     </div>
 
     <div class="card chart-card">
@@ -1039,6 +1169,11 @@ function renderSettings(){
       <div class="set-row">
         <div class="lb">預設匯率<small>只用作估算。每筆可另填實際港幣，會以實際數為準</small></div>
         <input class="set-input" id="rateInput" type="number" step="0.001" value="${S.rate}">
+      </div>
+      <div class="set-row">
+        <div class="lb">付款人名稱<small>同 Sheet 入面寫法一致，AA 先計得啱</small></div>
+        <input class="set-input" id="meNameSet" type="text" placeholder="我" value="${esc(S.payerNames.me)}" style="width:74px">
+        <input class="set-input" id="partnerNameSet" type="text" placeholder="同伴" value="${esc(S.payerNames.partner)}" style="width:74px">
       </div>
       <div class="set-row">
         <div class="lb">行程預算<small>HKD，用嚟計使用率同剩餘</small></div>
@@ -1136,7 +1271,7 @@ function renderSheet(){
       '<span>'+c.id+'</span></button>').join('');
 
   $('#payerRow').innerHTML = PAYERS.map(p =>
-    '<button class="chip2 '+(draft.payer===p?'on':'')+'" data-payer="'+p+'"><span class="av">'+p.slice(0,1)+'</span>'+p+'</button>').join('');
+    '<button class="chip2 '+(draft.payer===p?'on':'')+'" data-payer="'+p+'"><span class="av">'+esc(payerLabel(p).slice(0,1))+'</span>'+esc(payerLabel(p))+'</button>').join('');
 
   $('#payRow').innerHTML = PAYS.map(p =>
     '<button class="chip2 '+(draft.pay===p?'on':'')+'" data-pay="'+p+'">'+p+'</button>').join('');
@@ -1172,7 +1307,7 @@ function buildCSV(){
       it.title, it.cat,
       hasNum(it.hkd) ? Number(it.hkd).toFixed(2) : '',
       hasNum(it.cny) ? Number(it.cny).toFixed(2) : '',
-      it.payer, it.pay, it.note || ''
+      sheetPayer(it.payer), it.pay, it.note || ''
     ].map(q).join(','));
   });
   return '\ufeff' + lines.join('\r\n');
@@ -1288,7 +1423,7 @@ $('#saveBtn').addEventListener('click', async () => {
   const cat = catOf(draft.cat);
   const note = $('#noteInput').value.trim();
   const it = {
-    id: 'x' + Date.now(),
+    id: newId(),
     date: draft.date, title: note || (cat.id + '支出'),
     cat: cat.id,
     hkd: Math.round(hkd * 100) / 100,
@@ -1325,11 +1460,16 @@ $('#home').addEventListener('click', e => {
     const it = S.items.find(x => x.id === id);
     if(it){
       S.items = S.items.filter(x => x.id !== id);
-      saveState(); renderAll();
-      if(it.synced && it.row && S.endpoint){
-        apiPost({ action:'delete', row: it.row, check: it.title }).catch(() => {});
+      if(it.synced && S.endpoint){
+        S.pendingDeletes.push({ id: it.id, row: it.row || null, title: it.title, hkd: hasNum(it.hkd) ? Number(it.hkd) : null });
       }
-      toast('已刪除');
+      saveState(); renderAll();
+      if(S.pendingDeletes.length && navigator.onLine){
+        flushDeletes().then(() => renderAll()).catch(() => renderAll());
+        toast('已刪除，同步緊');
+      } else {
+        toast(S.pendingDeletes.length ? '已刪除，連線後自動同步刪除' : '已刪除');
+      }
     }
     return;
   }
@@ -1370,13 +1510,19 @@ $('#settings').addEventListener('click', e => {
     if(a === 'pull'){ syncNow(false); }
     if(a === 'reset'){
       if(confirm('清除本機所有紀錄？Google Sheet 唔會受影響。')){
-        S.items = []; saveState(); renderAll(); toast('已清除');
+        S.items = []; S.pendingDeletes = []; saveState(); renderAll(); toast('已清除');
       }
     }
     return;
   }
 });
 $('#settings').addEventListener('change', e => {
+  if(e.target.id === 'meNameSet' || e.target.id === 'partnerNameSet'){
+    S.payerNames.me = $('#meNameSet').value.trim();
+    S.payerNames.partner = $('#partnerNameSet').value.trim();
+    S.items.forEach(it => { it.payer = appPayer(it.payer); });
+    saveState(); renderAll(); toast('付款人名稱已更新');
+  }
   if(e.target.id === 'rateInput'){
     const v = Number(e.target.value);
     if(v > 0){ S.rate = v; saveState(); renderAll(); toast('匯率已更新'); }
@@ -1390,6 +1536,9 @@ $('#settings').addEventListener('change', e => {
 /* 連接 */
 function openConnect(){
   $('#endpointInput').value = S.endpoint || '';
+  $('#secretInput').value = S.secret || '';
+  $('#meNameInput').value = S.payerNames.me || '';
+  $('#partnerNameInput').value = S.payerNames.partner || '';
   $('#connectModal').classList.add('open');
 }
 $('#connectCancel').addEventListener('click', () => $('#connectModal').classList.remove('open'));
@@ -1417,12 +1566,18 @@ $('#connectSave').addEventListener('click', async () => {
   if(!/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec/.test(url)){
     toast('網址要係 https://script.google.com/macros/s/…/exec'); return;
   }
-  const old = S.endpoint;
+  const old = S.endpoint, oldSecret = S.secret;
+  const oldNames = Object.assign({}, S.payerNames);
   S.endpoint = url;
+  S.secret = $('#secretInput').value.trim();
+  S.payerNames.me = $('#meNameInput').value.trim();
+  S.payerNames.partner = $('#partnerNameInput').value.trim();
+  S.items.forEach(it => { it.payer = appPayer(it.payer); });
   try{
     toast('測試連線…');
     const res = await apiGet({ action:'ping' });
     if(!res.ok) throw new Error(res.error || '連線失敗');
+    await flushDeletes();
     await pushPending();
     await pullRows();
     S.syncErr = null;
@@ -1430,7 +1585,7 @@ $('#connectSave').addEventListener('click', async () => {
     $('#connectModal').classList.remove('open');
     toast('連接成功 · 已同步');
   }catch(e){
-    S.endpoint = old; S.syncErr = null; saveState();
+    S.endpoint = old; S.secret = oldSecret; S.payerNames = oldNames; S.syncErr = null; saveState();
     const raw = String(e.message || '');
     toast('連線失敗：' + (/fetch|network|load failed/i.test(raw) ? '連線不到 Apps Script' : raw));
   }
