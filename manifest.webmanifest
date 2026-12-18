@@ -1,0 +1,13 @@
+{
+  "name": "義烏旅程消費記錄",
+  "short_name": "義烏消費",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#F1F4FC",
+  "theme_color": "#F1F4FC",
+  "orientation": "portrait",
+  "icons": [
+    { "src": "icon-180.png", "sizes": "180x180", "type": "image/png" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}
